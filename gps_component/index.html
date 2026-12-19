@@ -53,6 +53,7 @@
       let lastSelection = "";
       let leafletLoading = false;
       let leafletFailed = false;
+      let lastAuthCommand = "";
 
       function sendValue(value) {
         window.parent.postMessage({type:"streamlit:setComponentValue", value, dataType:"json"}, "*");
@@ -62,6 +63,20 @@
       }
       function escapeHtml(text) {
         return String(text || "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
+      }
+      function applyAuthCookie() {
+        const commandId = args.command_id;
+        if (!commandId || commandId === lastAuthCommand) return;
+        lastAuthCommand = commandId;
+        const secure = window.location.protocol === "https:" ? "; Secure" : "";
+        if (args.token) {
+          document.cookie = `fieldtrip_auth=${encodeURIComponent(args.token)}; Max-Age=2592000; Path=/; SameSite=Lax${secure}`;
+        } else {
+          document.cookie = `fieldtrip_auth=; Max-Age=0; Path=/; SameSite=Lax${secure}`;
+        }
+        root.innerHTML = "";
+        sendHeight(0);
+        sendValue({ack:commandId});
       }
       function emit(eventType, action) {
         const point = lastPosition ? {
@@ -96,7 +111,7 @@
           }
           paintEngineer();
         }, error => {
-          const labels = {1:"Location permission was denied.",2:"GPS position is unavailable.",3:"GPS request timed out."};
+          const labels = {1:"Location permission was denied. Allow location for this site in your browser settings, then tap Resume GPS sharing.",2:"GPS position is unavailable. Check that Location is enabled on your device.",3:"GPS request timed out. Move outdoors or tap Resume GPS sharing to try again."};
           gpsError = labels[error.code] || error.message || "GPS is unavailable.";
           paintEngineer();
         }, {enableHighAccuracy:true, maximumAge:5000, timeout:20000});
@@ -242,7 +257,8 @@
       window.addEventListener("message", event => {
         if (event.data && event.data.type === "streamlit:render") {
           args = event.data.args || {};
-          if (args.mode === "engineer") paintEngineer();
+          if (args.mode === "auth_cookie") applyAuthCookie();
+          else if (args.mode === "engineer") paintEngineer();
           else paintMap();
         }
       });

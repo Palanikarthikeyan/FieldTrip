@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import hmac
@@ -28,6 +29,9 @@ STALE_AFTER_SECONDS = 60
 GPS_COMPONENT = components.declare_component(
     "fieldtrip_tracker", path=str(ROOT / "gps_component")
 )
+AUTH_COOKIE_COMPONENT = GPS_COMPONENT
+AUTH_COOKIE_NAME = "fieldtrip_auth"
+AUTH_SESSION_SECONDS = 60 * 60 * 24 * 30
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 UTC = timezone.utc
@@ -147,6 +151,43 @@ def security_configuration_warnings() -> list[str]:
     if any(len(str(row.get("pin", ""))) < 8 for row in configured):
         warnings.append("Some engineer PINs are shorter than 8 characters. Reset them in Team and access before sharing the app.")
     return warnings
+
+
+def _auth_signing_key() -> bytes:
+    password = str(secret_value("admin_password", os.environ.get("FIELDTRIP_ADMIN_PASSWORD", "")))
+    return hashlib.sha256(("FieldTripTracker session:" + password).encode("utf-8")).digest()
+
+
+def create_auth_token(role: str, engineer_id: int | None = None) -> str:
+    payload = {"role": role, "engineer_id": engineer_id, "expires": int(datetime.now(UTC).timestamp()) + AUTH_SESSION_SECONDS}
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(_auth_signing_key(), encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{signature}"
+
+
+def verify_auth_token(token: str | None) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    encoded, supplied_signature = token.rsplit(".", 1)
+    expected_signature = hmac.new(_auth_signing_key(), encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_signature, expected_signature):
+        return None
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        role = payload.get("role")
+        engineer_id = payload.get("engineer_id")
+        if int(payload.get("expires", 0)) <= int(datetime.now(UTC).timestamp()):
+            return None
+        if role == "admin":
+            return {"role": "admin", "engineer_id": None}
+        if role == "engineer" and isinstance(engineer_id, int) and engineer_id > 0:
+            engineer = get_engineer(engineer_id)
+            if engineer and engineer["active"]:
+                return {"role": "engineer", "engineer_id": engineer_id}
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+    return None
 
 
 def init_db() -> None:
@@ -986,10 +1027,17 @@ def render_login() -> None:
         if role == "Operations admin" and hmac.compare_digest(password, admin_password):
             st.session_state.auth_role = "admin"
             st.session_state.engineer_id = None
+            st.session_state._auth_signed_out = False
+            st.session_state._auth_cookie_command = {"id": secrets.token_urlsafe(12), "token": create_auth_token("admin")}
             st.rerun()
         elif role == "Service engineer" and engineer_id and authenticate_engineer(engineer_id, pin):
             st.session_state.auth_role = "engineer"
             st.session_state.engineer_id = engineer_id
+            st.session_state._auth_signed_out = False
+            st.session_state._auth_cookie_command = {
+                "id": secrets.token_urlsafe(12),
+                "token": create_auth_token("engineer", int(engineer_id)),
+            }
             st.rerun()
         else:
             st.error("Sign-in failed. Check the password or PIN and try again.")
@@ -1021,7 +1069,21 @@ def main() -> None:
     apply_styles()
 
     if "auth_role" not in st.session_state:
-        st.session_state.auth_role = None
+        cookie_token = st.context.cookies.get(AUTH_COOKIE_NAME, "")
+        restored = verify_auth_token(cookie_token)
+        st.session_state.auth_role = restored["role"] if restored else None
+        st.session_state.engineer_id = restored["engineer_id"] if restored else None
+        st.session_state._auth_signed_out = False
+    cookie_command = st.session_state.get("_auth_cookie_command")
+    cookie_result = AUTH_COOKIE_COMPONENT(
+        mode="auth_cookie",
+        token=cookie_command["token"] if cookie_command else None,
+        command_id=cookie_command["id"] if cookie_command else None,
+        key="fieldtrip_auth_cookie",
+        default=None,
+    )
+    if cookie_command and isinstance(cookie_result, dict) and cookie_result.get("ack") == cookie_command["id"]:
+        st.session_state._auth_cookie_command = None
     if not st.session_state.auth_role:
         render_login()
         return
@@ -1038,6 +1100,8 @@ def main() -> None:
         if st.button("Sign out", use_container_width=True, key="logout"):
             st.session_state.auth_role = None
             st.session_state.engineer_id = None
+            st.session_state._auth_signed_out = True
+            st.session_state._auth_cookie_command = {"id": secrets.token_urlsafe(12), "token": ""}
             st.rerun()
         st.caption("Location collection is active only after an engineer starts a shift.")
 
