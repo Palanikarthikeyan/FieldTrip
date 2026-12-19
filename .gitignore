@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+tracking.db
+*.sqlite
+*.sqlite3
+.venv/
+venv/
+.env
+js_syntax_check.tmp.js
