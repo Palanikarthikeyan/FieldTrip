@@ -1,6 +1,6 @@
 # FieldTripTracker
 
-FieldTripTracker is a mobile-friendly Streamlit web app for coordinating field service engineers. The operations dashboard shows selected employees on a Leaflet/OpenStreetMap map, current status, route history, travel/service/waiting time, customer visits and activity events. Engineers use the same site on a phone to share GPS and record each service stop.
+FieldTripTracker is a mobile-friendly Streamlit web app for coordinating field service engineers. The operations dashboard shows selected employees on a native PyDeck map, with color-coded routes, current status, travel/service/waiting time, customer visits and activity events. Engineers use the same site on a phone to share GPS and record each service stop.
 
 ## Engineer workflow
 
@@ -45,4 +45,4 @@ Community Cloud does not guarantee persistence of files written while an app run
 
 ## Notes for the customer demonstration
 
-Leaflet map tiles require internet access and browser location requires HTTPS on phones (localhost is allowed for laptop testing). The initial version is a foreground mobile web app. It does not reliably track when the phone browser is closed or suspended. Android background tracking, managed accounts, customer/site management and production hosting can be added after the web workflow is approved.
+Map tiles require internet access and browser location requires HTTPS on phones (localhost is allowed for laptop testing). The initial version is a foreground mobile web app. It does not reliably track when the phone browser is closed or suspended. Android background tracking, managed accounts, customer/site management and production hosting can be added after the web workflow is approved.

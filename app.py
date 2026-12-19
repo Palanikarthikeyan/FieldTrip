@@ -18,6 +18,7 @@ from typing import Any
 
 import streamlit as st
 import streamlit.components.v1 as components
+import pydeck as pdk
 from streamlit.errors import StreamlitSecretNotFoundError
 
 
@@ -123,7 +124,7 @@ def configured_engineers() -> list[dict[str, Any]]:
             pin = str(row["pin"])
         except (KeyError, TypeError, ValueError):
             continue
-        if engineer_id > 0 and name and len(pin) >= 8 and not pin.lower().startswith("changeme"):
+        if engineer_id > 0 and name and pin and not pin.lower().startswith("changeme"):
             if engineer_id in seen_ids or name.casefold() in seen_names:
                 return []
             result.append({"id": engineer_id, "name": name, "pin": pin})
@@ -134,7 +135,18 @@ def configured_engineers() -> list[dict[str, Any]]:
 
 def security_configuration_ready() -> bool:
     admin_password = str(secret_value("admin_password", os.environ.get("FIELDTRIP_ADMIN_PASSWORD", "")))
-    return len(admin_password) >= 12 and not admin_password.lower().startswith("replace-") and bool(configured_engineers())
+    return bool(admin_password) and not admin_password.lower().startswith("replace-") and bool(configured_engineers())
+
+
+def security_configuration_warnings() -> list[str]:
+    warnings = []
+    admin_password = str(secret_value("admin_password", os.environ.get("FIELDTRIP_ADMIN_PASSWORD", "")))
+    if admin_password and len(admin_password) < 12:
+        warnings.append("Use an admin password of at least 12 characters before sharing the app.")
+    configured = secret_value("engineers", []) or []
+    if any(len(str(row.get("pin", ""))) < 8 for row in configured):
+        warnings.append("Some engineer PINs are shorter than 8 characters. Reset them in Team and access before sharing the app.")
+    return warnings
 
 
 def init_db() -> None:
@@ -562,7 +574,135 @@ def record_demo_run(engineer_ids: list[int]) -> None:
 
 
 def render_map(tracks: list[dict[str, Any]], selection_key: str, height: int = 620) -> None:
-    GPS_COMPONENT(mode="map", tracks=tracks, selection_key=selection_key, height=height, key="fieldtrip_map")
+    routes: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    coordinates: list[tuple[float, float]] = []
+
+    def rgba(status: str) -> list[int]:
+        color = STATUS_COLORS.get(status, "#64748b").lstrip("#")
+        return [int(color[index : index + 2], 16) for index in (0, 2, 4)] + [235]
+
+    for track in tracks:
+        points = track.get("points", [])
+        for point in points:
+            coordinates.append((point["lat"], point["lon"]))
+        for index in range(1, len(points)):
+            previous, point = points[index - 1], points[index]
+            try:
+                gap_seconds = (
+                    datetime.fromisoformat(point["ts_raw"])
+                    - datetime.fromisoformat(previous["ts_raw"])
+                ).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                gap_seconds = 0
+            segment_status = "No signal" if gap_seconds > 90 else point["status"]
+            routes.append(
+                {
+                    "name": track["name"],
+                    "status": segment_status,
+                    "path": [[previous["lon"], previous["lat"]], [point["lon"], point["lat"]]],
+                    "color": rgba(segment_status),
+                }
+            )
+        marker = track.get("marker")
+        if marker:
+            coordinates.append((marker["lat"], marker["lon"]))
+            markers.append(
+                {
+                    "name": track["name"],
+                    "label": f"{track['name']} · {marker['status']}",
+                    "status": marker["status"],
+                    "lat": marker["lat"],
+                    "lon": marker["lon"],
+                    "updated_at": marker.get("ts", ""),
+                    "age_seconds": marker.get("age_seconds", 0),
+                    "color": rgba(marker["status"]),
+                    "radius": 95,
+                }
+            )
+
+    if coordinates:
+        latitudes = [coordinate[0] for coordinate in coordinates]
+        longitudes = [coordinate[1] for coordinate in coordinates]
+        center_lat = (min(latitudes) + max(latitudes)) / 2
+        center_lon = (min(longitudes) + max(longitudes)) / 2
+        extent = max(max(latitudes) - min(latitudes), max(longitudes) - min(longitudes))
+        zoom = 14 if extent < 0.01 else 13 if extent < 0.03 else 12 if extent < 0.08 else 10
+    else:
+        center_lat, center_lon, zoom = 12.9716, 77.5946, 11
+
+    layers = []
+    if routes:
+        layers.append(
+            pdk.Layer(
+                "PathLayer",
+                data=routes,
+                id="engineer-routes",
+                get_path="path",
+                get_color="color",
+                width_min_pixels=4,
+                width_scale=1,
+                pickable=True,
+                auto_highlight=True,
+            )
+        )
+    if markers:
+        layers.extend(
+            [
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    data=markers,
+                    id="engineer-markers",
+                    get_position="[lon, lat]",
+                    get_fill_color="color",
+                    get_line_color=[255, 255, 255, 255],
+                    get_line_width=2,
+                    get_radius="radius",
+                    radius_min_pixels=8,
+                    radius_max_pixels=18,
+                    line_width_min_pixels=2,
+                    stroked=True,
+                    filled=True,
+                    pickable=True,
+                    auto_highlight=True,
+                ),
+                pdk.Layer(
+                    "TextLayer",
+                    data=markers,
+                    id="engineer-labels",
+                    get_position="[lon, lat]",
+                    get_text="label",
+                    get_color=[25, 38, 58, 255],
+                    get_size=13,
+                    get_pixel_offset=[0, -15],
+                    get_alignment_baseline="bottom",
+                    size_units="pixels",
+                    size_min_pixels=11,
+                    size_max_pixels=15,
+                    pickable=False,
+                ),
+            ]
+        )
+
+    deck = pdk.Deck(
+        layers=layers,
+        initial_view_state=pdk.ViewState(
+            latitude=center_lat,
+            longitude=center_lon,
+            zoom=zoom,
+            pitch=0,
+            bearing=0,
+        ),
+        map_style=None,
+        tooltip={
+            "html": "<b>{name}</b><br/>{status}<br/>{updated_at}<br/>{age_seconds}s since GPS update",
+            "style": {"backgroundColor": "#17243b", "color": "white"},
+        },
+    )
+    if not markers:
+        st.info("No GPS records for this selection and date yet. The map is centered on Bengaluru.")
+    map_key = hashlib.sha1(selection_key.encode("utf-8")).hexdigest()[:12]
+    st.pydeck_chart(deck, height=height, width="stretch", key=f"fieldtrip_map_{map_key}")
 
 
 def render_employee_tracker(engineer: dict[str, Any]) -> None:
@@ -901,6 +1041,10 @@ def main() -> None:
             st.rerun()
         st.caption("Location collection is active only after an engineer starts a shift.")
 
+    if st.session_state.auth_role == "admin":
+        for warning in security_configuration_warnings():
+            st.warning(warning)
+
     if st.session_state.auth_role == "engineer":
         engineer = get_engineer(int(st.session_state.engineer_id))
         if not engineer or not engineer["active"]:
@@ -923,7 +1067,6 @@ def main() -> None:
         if st.button("Generate sample trips", type="primary", disabled=not selected_ids):
             record_demo_run(selected_ids)
             st.success("Sample routes were added to the demo history.")
-            st.rerun()
         if selected_ids:
             today = datetime.now(IST).date()
             chosen = [e for e in engineers if e["id"] in selected_ids]
