@@ -4,8 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FieldTripTracker map</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <style>
     :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#182337}
     *{box-sizing:border-box}
@@ -53,6 +51,8 @@
       let customerDraft = "";
       let gpsError = "";
       let lastSelection = "";
+      let leafletLoading = false;
+      let leafletFailed = false;
 
       function sendValue(value) {
         window.parent.postMessage({type:"streamlit:setComponentValue", value, dataType:"json"}, "*");
@@ -154,13 +154,43 @@
         routeLayer = L.layerGroup().addTo(map);
         setTimeout(() => map.invalidateSize(), 100);
       }
+      function loadLeaflet() {
+        if (window.L || leafletLoading || leafletFailed) return;
+        leafletLoading = true;
+        const css = document.createElement("link");
+        css.rel = "stylesheet";
+        css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+        document.head.appendChild(css);
+        const script = document.createElement("script");
+        script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+        script.async = true;
+        script.onload = () => {
+          leafletLoading = false;
+          paintMap();
+        };
+        script.onerror = () => {
+          leafletLoading = false;
+          leafletFailed = true;
+          paintMap();
+        };
+        document.head.appendChild(script);
+      }
       function paintMap() {
         if (!document.getElementById("map")) root.innerHTML = `<div id="map"></div>`;
-        ensureMap();
-        if (!map || !routeLayer) {
-          sendHeight(80);
+        if (!window.L) {
+          const holder = document.getElementById("map");
+          const oldNote = root.querySelector(".map-empty");
+          if (oldNote) oldNote.remove();
+          const note = document.createElement("div");
+          note.className = "map-empty";
+          note.textContent = leafletFailed ? "Map library could not load. Check internet access and refresh." : "Loading map…";
+          holder.appendChild(note);
+          if (!leafletFailed) loadLeaflet();
+          sendHeight(630);
           return;
         }
+        ensureMap();
+        if (!map || !routeLayer) return;
         const oldEmptyNote = root.querySelector(".map-empty");
         if (oldEmptyNote) oldEmptyNote.remove();
         routeLayer.clearLayers();
