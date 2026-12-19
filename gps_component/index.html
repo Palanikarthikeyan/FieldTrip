@@ -66,6 +66,8 @@
       }
       function applyAuthCookie() {
         const commandId = args.command_id;
+        root.innerHTML = "";
+        sendHeight(0);
         if (!commandId || commandId === lastAuthCommand) return;
         lastAuthCommand = commandId;
         const secure = window.location.protocol === "https:" ? "; Secure" : "";
@@ -74,8 +76,6 @@
         } else {
           document.cookie = `fieldtrip_auth=; Max-Age=0; Path=/; SameSite=Lax${secure}`;
         }
-        root.innerHTML = "";
-        sendHeight(0);
         sendValue({ack:commandId});
       }
       function emit(eventType, action) {
@@ -93,8 +93,13 @@
         });
       }
       function startWatch() {
+        if (!window.isSecureContext) {
+          gpsError = "Location access requires HTTPS. Open the deployed HTTPS app, or use localhost for laptop testing.";
+          paintEngineer();
+          return;
+        }
         if (currentWatch !== null || !navigator.geolocation) {
-          if (!navigator.geolocation) gpsError = "This browser does not provide GPS location.";
+          if (!navigator.geolocation) gpsError = "This browser does not provide GPS location. Use a current browser over HTTPS.";
           paintEngineer();
           return;
         }
