@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FieldTripTracker map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#182337}
+    *{box-sizing:border-box}
+    body{margin:0;background:transparent}
+    #root{width:100%}
+    #map{width:100%;height:610px;border:1px solid #e4e9f0;border-radius:16px;overflow:hidden;background:#e9eff4}
+    .tracker{background:#fff;border:1px solid #e5eaf1;border-radius:18px;padding:22px;box-shadow:0 8px 26px #1c2f4a0a}
+    .tracker-top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:18px}
+    .eyebrow{text-transform:uppercase;font-size:10px;letter-spacing:.14em;color:#728097;font-weight:750}
+    .tracker h2{font-size:22px;margin:5px 0 0;letter-spacing:-.04em}
+    .status-pill{padding:7px 11px;border-radius:999px;background:#f0f3f7;color:#5a677a;font-size:12px;font-weight:700;white-space:nowrap}
+    .customer-label{display:block;font-size:12px;font-weight:700;margin:15px 0 6px;color:#354257}
+    .customer-input{width:100%;height:44px;border:1px solid #d9e0e9;border-radius:10px;padding:0 12px;font-size:14px;outline:none;background:#fff}
+    .customer-input:focus{border-color:#3574d4;box-shadow:0 0 0 3px #3574d41c}
+    .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:13px}
+    .action-button{border:0;border-radius:11px;padding:12px 14px;font-size:13px;font-weight:700;cursor:pointer;transition:transform .12s,filter .12s}
+    .action-button:hover{filter:brightness(.97);transform:translateY(-1px)}
+    .primary{background:#1f6feb;color:white}.secondary{background:#f2f5f9;color:#26364c}.warning{background:#fff3d8;color:#875508}.danger{background:#fff0f0;color:#b4232e}
+    .wide{grid-column:1/-1}
+    .gps-note{background:#f4f7fa;border-radius:11px;padding:12px 13px;margin-top:15px;font-size:12px;line-height:1.5;color:#536176;min-height:42px}
+    .gps-error{background:#fff0f0;color:#a7212b}
+    .fine-print{color:#7d8999;font-size:11px;line-height:1.45;margin:13px 0 0}
+    .leaflet-tooltip.engineer-label{background:#182337;border:0;border-radius:7px;color:#fff;font-size:11px;font-weight:700;box-shadow:0 3px 10px #10182844;padding:5px 8px}
+    .leaflet-tooltip.engineer-label:before{border-top-color:#182337}
+    .map-empty{position:absolute;z-index:500;top:14px;left:50%;transform:translateX(-50%);background:#ffffffeb;border:1px solid #e4e9f0;border-radius:999px;padding:8px 12px;font-size:12px;color:#5b687a;box-shadow:0 3px 14px #1c2f4a14;white-space:nowrap}
+    @media(max-width:520px){#map{height:460px}.tracker{padding:17px}.tracker h2{font-size:20px}.actions{grid-template-columns:1fr}.wide{grid-column:auto}}
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    (() => {
+      const root = document.getElementById("root");
+      const colors = {
+        "Travelling":"#16a34a", "Waiting / traffic":"#f59e0b", "Reached":"#2563eb",
+        "Service":"#9333ea", "Completed":"#0891b2", "No signal":"#dc2626",
+        "No updates":"#94a3b8", "Off duty":"#64748b"
+      };
+      let args = {};
+      let map = null;
+      let routeLayer = null;
+      let currentWatch = null;
+      let lastPosition = null;
+      let lastSentAt = 0;
+      let customerDraft = "";
+      let gpsError = "";
+      let lastSelection = "";
+
+      function sendValue(value) {
+        window.parent.postMessage({type:"streamlit:setComponentValue", value, dataType:"json"}, "*");
+      }
+      function sendHeight(height) {
+        window.parent.postMessage({type:"streamlit:setFrameHeight", height}, "*");
+      }
+      function escapeHtml(text) {
+        return String(text || "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[char]));
+      }
+      function emit(eventType, action) {
+        const point = lastPosition ? {
+          lat:lastPosition.coords.latitude,
+          lon:lastPosition.coords.longitude,
+          accuracy:lastPosition.coords.accuracy
+        } : {lat:null,lon:null,accuracy:null};
+        sendValue({
+          event_id:(window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          event_type:eventType,
+          action:action || "",
+          customer:customerDraft.trim().slice(0,120),
+          ...point
+        });
+      }
+      function startWatch() {
+        if (currentWatch !== null || !navigator.geolocation) {
+          if (!navigator.geolocation) gpsError = "This browser does not provide GPS location.";
+          paintEngineer();
+          return;
+        }
+        gpsError = "Waiting for GPS… allow location access when the browser asks.";
+        paintEngineer();
+        currentWatch = navigator.geolocation.watchPosition(position => {
+          lastPosition = position;
+          gpsError = "Location sharing is active. Keep this page open during the shift.";
+          const now = Date.now();
+          const elapsed = now - lastSentAt;
+          if (elapsed >= 15000) {
+            lastSentAt = now;
+            emit("location");
+          }
+          paintEngineer();
+        }, error => {
+          const labels = {1:"Location permission was denied.",2:"GPS position is unavailable.",3:"GPS request timed out."};
+          gpsError = labels[error.code] || error.message || "GPS is unavailable.";
+          paintEngineer();
+        }, {enableHighAccuracy:true, maximumAge:5000, timeout:20000});
+      }
+      function stopWatch() {
+        if (currentWatch !== null && navigator.geolocation) navigator.geolocation.clearWatch(currentWatch);
+        currentWatch = null;
+      }
+      function doAction(action) {
+        if (action !== "end_shift") startWatch();
+        emit("transition", action);
+        if (action === "end_shift") stopWatch();
+      }
+      function actionButton(label, action, style, wide) {
+        return `<button class="action-button ${style || "secondary"} ${wide ? "wide" : ""}" data-action="${action}">${label}</button>`;
+      }
+      function paintEngineer() {
+        const status = args.status || "Off duty";
+        let actions = "";
+        if (["Off duty", "No updates"].includes(status)) {
+          actions = actionButton("Start shift & share GPS", "start_shift", "primary", true);
+        } else if (status === "Travelling") {
+          actions = actionButton("Resume GPS sharing", "resume_gps", "secondary", true) + actionButton("Reached customer", "reached", "primary") + actionButton("Waiting / traffic", "waiting", "warning") + actionButton("End shift", "end_shift", "danger", true);
+        } else if (status === "Waiting / traffic") {
+          actions = actionButton("Resume GPS sharing", "resume_gps", "secondary", true) + actionButton("Resume travel", "resume_travel", "primary") + actionButton("Reached customer", "reached", "secondary") + actionButton("End shift", "end_shift", "danger", true);
+        } else if (status === "Reached") {
+          actions = actionButton("Resume GPS sharing", "resume_gps", "secondary", true) + actionButton("Start service", "start_service", "primary") + actionButton("Leave customer", "start_shift", "secondary") + actionButton("End shift", "end_shift", "danger", true);
+        } else if (status === "Service") {
+          actions = actionButton("Resume GPS sharing", "resume_gps", "secondary", true) + actionButton("Finish service & travel", "finish_service", "primary", true) + actionButton("End shift", "end_shift", "danger", true);
+        }
+        const shouldShowCustomer = ["Travelling", "Waiting / traffic", "Reached", "Service"].includes(status);
+        root.innerHTML = `<div class="tracker">
+          <div class="tracker-top"><div><div class="eyebrow">Engineer check-in</div><h2>${escapeHtml(args.engineer_name || "Service engineer")}</h2></div>
+          <span class="status-pill" style="color:${colors[status] || "#536176"}">${escapeHtml(status)}</span></div>
+          ${shouldShowCustomer ? `<label class="customer-label" for="customer">Customer / site name</label><input id="customer" class="customer-input" maxlength="120" placeholder="e.g. Apex Medical, Indiranagar" value="${escapeHtml(customerDraft)}">` : ""}
+          <div class="actions">${actions}</div>
+          <div class="gps-note ${gpsError.includes("denied") || gpsError.includes("unavailable") ? "gps-error" : ""}">${escapeHtml(gpsError || (lastPosition ? `GPS active · ±${Math.round(lastPosition.coords.accuracy)} m accuracy` : "GPS sharing is off until you start your shift."))}</div>
+          <p class="fine-print">Location is recorded only while your shift is active. Reaching, service and waiting changes are saved with the time and last known position.</p>
+        </div>`;
+        const customerInput = document.getElementById("customer");
+        if (customerInput) customerInput.addEventListener("input", event => { customerDraft = event.target.value; });
+        root.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () => {
+          if (button.dataset.action === "resume_gps") { startWatch(); return; }
+          doAction(button.dataset.action);
+        }));
+        sendHeight(Math.ceil(root.getBoundingClientRect().height + 8));
+      }
+      function ensureMap() {
+        if (map || !window.L) return;
+        map = L.map("map", {scrollWheelZoom:true}).setView([12.9716,77.5946], 12);
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom:19,
+          attribution:"© OpenStreetMap contributors"
+        }).addTo(map);
+        routeLayer = L.layerGroup().addTo(map);
+        setTimeout(() => map.invalidateSize(), 100);
+      }
+      function paintMap() {
+        if (!document.getElementById("map")) root.innerHTML = `<div id="map"></div>`;
+        ensureMap();
+        if (!map || !routeLayer) {
+          sendHeight(80);
+          return;
+        }
+        const oldEmptyNote = root.querySelector(".map-empty");
+        if (oldEmptyNote) oldEmptyNote.remove();
+        routeLayer.clearLayers();
+        const pointsForBounds = [];
+        let found = false;
+        (args.tracks || []).forEach(track => {
+          const points = track.points || [];
+          points.forEach((point, index) => {
+            if (index === 0) { pointsForBounds.push([point.lat,point.lon]); return; }
+            const previous = points[index - 1];
+            const gap = Date.parse(point.ts_raw || "") - Date.parse(previous.ts_raw || "");
+            const disconnected = Number.isFinite(gap) && gap > 90000;
+            L.polyline([[previous.lat,previous.lon],[point.lat,point.lon]], {
+              color:disconnected ? colors["No signal"] : (colors[point.status] || colors.Travelling),
+              weight:4,
+              opacity:.82,
+              dashArray:disconnected ? "7 8" : null
+            }).addTo(routeLayer);
+            pointsForBounds.push([point.lat,point.lon]);
+            found = true;
+          });
+          const marker = track.marker;
+          if (marker) {
+            found = true;
+            pointsForBounds.push([marker.lat,marker.lon]);
+            const color = colors[marker.status] || colors["No updates"];
+            L.circleMarker([marker.lat,marker.lon], {
+              radius:9,color:"#fff",weight:2,fillColor:color,fillOpacity:1
+            }).bindTooltip(`${escapeHtml(track.name)} · ${escapeHtml(marker.status)}`, {
+              permanent:true,direction:"top",offset:[0,-7],className:"engineer-label"
+            }).bindPopup(`<b>${escapeHtml(track.name)}</b><br>${escapeHtml(marker.status)}<br>${escapeHtml(marker.ts)}<br>${marker.age_seconds ? `${marker.age_seconds}s since last GPS update` : ""}`).addTo(routeLayer);
+          }
+        });
+        if (found && lastSelection !== (args.selection_key || "")) {
+          if (pointsForBounds.length > 1) map.fitBounds(pointsForBounds,{padding:[34,34],maxZoom:14});
+          else map.setView(pointsForBounds[0],14);
+          lastSelection = args.selection_key || "";
+        }
+        if (!found) {
+          const holder = document.getElementById("map");
+          const note = document.createElement("div");
+          note.className = "map-empty";
+          note.textContent = "No GPS records for this selection and date";
+          holder.appendChild(note);
+        }
+        setTimeout(() => map.invalidateSize(), 30);
+        sendHeight(630);
+      }
+      window.addEventListener("message", event => {
+        if (event.data && event.data.type === "streamlit:render") {
+          args = event.data.args || {};
+          if (args.mode === "engineer") paintEngineer();
+          else paintMap();
+        }
+      });
+      window.parent.postMessage({type:"streamlit:componentReady", apiVersion:1}, "*");
+      sendHeight(640);
+    })();
+  </script>
+</body>
+</html>

@@ -1,9 +1,11 @@
 __pycache__/
 *.py[cod]
 tracking.db
+fieldtrip.db
 *.sqlite
 *.sqlite3
 .venv/
 venv/
 .env
+.streamlit/secrets.toml
 js_syntax_check.tmp.js
